@@ -3702,30 +3702,38 @@ fn decrypt_optional_secret(
     store: &crate::security::SecretStore,
     value: &mut Option<String>,
     field_name: &str,
-) -> Result<()> {
+) -> Result<bool> {
+    let mut migrated = false;
     if let Some(raw) = value.clone() {
         if crate::security::SecretStore::is_encrypted(&raw) {
-            *value = Some(
-                store
-                    .decrypt(&raw)
-                    .with_context(|| format!("Failed to decrypt {field_name}"))?,
-            );
+            let (plaintext, new_value) = store
+                .decrypt_and_migrate(&raw)
+                .with_context(|| format!("Failed to decrypt {field_name}"))?;
+            *value = Some(plaintext);
+            if new_value.is_some() {
+                migrated = true;
+            }
         }
     }
-    Ok(())
+    Ok(migrated)
 }
 
 fn decrypt_secret(
     store: &crate::security::SecretStore,
     value: &mut String,
     field_name: &str,
-) -> Result<()> {
+) -> Result<bool> {
+    let mut migrated = false;
     if crate::security::SecretStore::is_encrypted(value) {
-        *value = store
-            .decrypt(value)
+        let (plaintext, new_value) = store
+            .decrypt_and_migrate(value)
             .with_context(|| format!("Failed to decrypt {field_name}"))?;
+        *value = plaintext;
+        if new_value.is_some() {
+            migrated = true;
+        }
     }
-    Ok(())
+    Ok(migrated)
 }
 
 fn encrypt_optional_secret(
@@ -3837,41 +3845,48 @@ impl Config {
             config.config_path = config_path.clone();
             config.workspace_dir = workspace_dir;
             let store = crate::security::SecretStore::new(&zeroclaw_dir, config.secrets.encrypt);
-            decrypt_optional_secret(&store, &mut config.api_key, "config.api_key")?;
-            decrypt_optional_secret(
+            let mut migrated = false;
+            migrated |= decrypt_optional_secret(&store, &mut config.api_key, "config.api_key")?;
+            migrated |= decrypt_optional_secret(
                 &store,
                 &mut config.composio.api_key,
                 "config.composio.api_key",
             )?;
 
-            decrypt_optional_secret(
+            migrated |= decrypt_optional_secret(
                 &store,
                 &mut config.browser.computer_use.api_key,
                 "config.browser.computer_use.api_key",
             )?;
 
-            decrypt_optional_secret(
+            migrated |= decrypt_optional_secret(
                 &store,
                 &mut config.web_search.brave_api_key,
                 "config.web_search.brave_api_key",
             )?;
 
-            decrypt_optional_secret(
+            migrated |= decrypt_optional_secret(
                 &store,
                 &mut config.storage.provider.config.db_url,
                 "config.storage.provider.config.db_url",
             )?;
 
             for agent in config.agents.values_mut() {
-                decrypt_optional_secret(&store, &mut agent.api_key, "config.agents.*.api_key")?;
+                migrated |=
+                    decrypt_optional_secret(&store, &mut agent.api_key, "config.agents.*.api_key")?;
             }
 
             if let Some(ref mut ns) = config.channels_config.nostr {
-                decrypt_secret(
+                migrated |= decrypt_secret(
                     &store,
                     &mut ns.private_key,
                     "config.channels_config.nostr.private_key",
                 )?;
+            }
+
+            if migrated {
+                tracing::info!("Migrating config to new secure secret format");
+                config.save().await?;
             }
 
             config.apply_env_overrides();
