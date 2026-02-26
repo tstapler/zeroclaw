@@ -10,12 +10,17 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
+/// Look Tool for camera capture and vision
+///
+/// This tool captures images from the camera and can describe them
+/// or find specific objects using a local vision model.
 pub struct LookTool {
     config: RobotConfig,
     capture_dir: PathBuf,
 }
 
 impl LookTool {
+    /// Create a new LookTool with the given configuration
     pub fn new(config: RobotConfig) -> Self {
         let capture_dir = directories::UserDirs::new()
             .map(|d| d.home_dir().join(".zeroclaw/captures"))

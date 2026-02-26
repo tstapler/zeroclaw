@@ -10,12 +10,17 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
+/// Speak Tool for text-to-speech and sound effects
+///
+/// This tool converts text to speech using Piper TTS and plays it
+/// through the speaker. It also supports playing predefined sound effects.
 pub struct SpeakTool {
     config: RobotConfig,
     audio_dir: PathBuf,
 }
 
 impl SpeakTool {
+    /// Create a new SpeakTool with the given configuration
     pub fn new(config: RobotConfig) -> Self {
         let audio_dir = directories::UserDirs::new()
             .map(|d| d.home_dir().join(".zeroclaw/tts_cache"))

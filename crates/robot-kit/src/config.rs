@@ -22,76 +22,82 @@ pub struct RobotConfig {
     pub safety: SafetyConfig,
 }
 
+/// Motor control and movement configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DriveConfig {
-    /// "ros2", "gpio", "serial", or "mock"
+    /// Backend implementation: "ros2", "gpio", "serial", or "mock"
     pub backend: String,
 
     /// ROS2 topic for cmd_vel (if using ROS2)
     pub ros2_topic: String,
 
-    /// Serial port (if using serial)
+    /// Serial port device path (if using serial)
     pub serial_port: String,
 
-    /// Max speed in m/s
+    /// Maximum linear speed in meters per second
     pub max_speed: f64,
 
-    /// Max rotation in rad/s
+    /// Maximum rotational speed in radians per second
     pub max_rotation: f64,
 }
 
+/// Camera and vision configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CameraConfig {
-    /// Camera device (e.g., "/dev/video0" or "picam")
+    /// Camera device path (e.g., "/dev/video0" or "picam")
     pub device: String,
 
-    /// Resolution
+    /// Camera resolution width in pixels
     pub width: u32,
+    /// Camera resolution height in pixels
     pub height: u32,
 
-    /// Vision model for description ("llava", "moondream", or "none")
+    /// Vision model for image description ("llava", "moondream", or "none")
     pub vision_model: String,
 
-    /// Ollama URL for vision
+    /// Ollama API base URL for vision model inference
     pub ollama_url: String,
 }
 
+/// Audio recording and playback configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioConfig {
-    /// Microphone device (ALSA name or "default")
+    /// Microphone ALSA device name (e.g., "default" or "hw:1,0")
     pub mic_device: String,
 
-    /// Speaker device
+    /// Speaker ALSA device name
     pub speaker_device: String,
 
-    /// Whisper model size ("tiny", "base", "small")
+    /// Whisper speech-to-text model size ("tiny", "base", "small")
     pub whisper_model: String,
 
-    /// Path to whisper.cpp binary
+    /// System path to whisper.cpp executable
     pub whisper_path: PathBuf,
 
-    /// Path to piper binary
+    /// System path to piper text-to-speech executable
     pub piper_path: PathBuf,
 
-    /// Piper voice model
+    /// Piper voice model name
     pub piper_voice: String,
 }
 
+/// Environmental sensor configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SensorConfig {
-    /// LIDAR device (e.g., "/dev/ttyUSB0")
+    /// LIDAR serial port (e.g., "/dev/ttyUSB0")
     pub lidar_port: String,
 
-    /// LIDAR type ("rplidar", "ydlidar", "mock")
+    /// LIDAR hardware type ("rplidar", "ydlidar", or "mock")
     pub lidar_type: String,
 
-    /// GPIO pins for motion sensors (BCM numbering)
+    /// BCM GPIO pin numbers for PIR motion sensors
     pub motion_pins: Vec<u8>,
 
-    /// Ultrasonic sensor pins (trigger, echo)
+    /// GPIO pins for ultrasonic sensor: (trigger_pin, echo_pin)
     pub ultrasonic_pins: Option<(u8, u8)>,
 }
 
+/// Safety system and collision avoidance configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SafetyConfig {
     /// Minimum obstacle distance before auto-stop (meters)
@@ -202,13 +208,13 @@ impl Default for RobotConfig {
 }
 
 impl RobotConfig {
-    /// Load from TOML file
+    /// Load robot configuration from a TOML file
     pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
         let content = std::fs::read_to_string(path)?;
         Ok(toml::from_str(&content)?)
     }
 
-    /// Save to TOML file
+    /// Save current configuration to a TOML file
     pub fn save(&self, path: &std::path::Path) -> anyhow::Result<()> {
         let content = toml::to_string_pretty(self)?;
         std::fs::write(path, content)?;

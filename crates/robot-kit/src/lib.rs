@@ -82,21 +82,28 @@
 //! The safety system runs as an independent task and can override any
 //! AI decision. This prevents collisions even if the LLM hallucinates.
 
-// TODO: Re-enable once all public items are documented
-// #![warn(missing_docs)]
-#![allow(missing_docs)]
+#![warn(missing_docs)]
 #![warn(clippy::all)]
 
+/// Configuration structures for the robot hardware and safety system
 pub mod config;
+/// Core traits and shared types for robot tools
 pub mod traits;
 
+/// Drive tool for motor control and movement
 pub mod drive;
+/// Emote tool for expressions and sound effects
 pub mod emote;
+/// Listen tool for speech-to-text
 pub mod listen;
+/// Look tool for camera capture and vision
 pub mod look;
+/// Sense tool for environmental sensors (LIDAR, motion, etc.)
 pub mod sense;
+/// Speak tool for text-to-speech
 pub mod speak;
 
+/// Safety monitor and safety-aware wrappers
 #[cfg(feature = "safety")]
 pub mod safety;
 
@@ -104,16 +111,26 @@ pub mod safety;
 mod tests;
 
 // Re-exports for convenience
+
+/// Re-export of RobotConfig
 pub use config::RobotConfig;
+/// Re-export of Tool trait and related types
 pub use traits::{Tool, ToolResult, ToolSpec};
 
+/// Re-export of DriveTool
 pub use drive::DriveTool;
+/// Re-export of EmoteTool
 pub use emote::EmoteTool;
+/// Re-export of ListenTool
 pub use listen::ListenTool;
+/// Re-export of LookTool
 pub use look::LookTool;
+/// Re-export of SenseTool
 pub use sense::SenseTool;
+/// Re-export of SpeakTool
 pub use speak::SpeakTool;
 
+/// Re-exports of safety-related types
 #[cfg(feature = "safety")]
 pub use safety::{preflight_check, SafeDrive, SafetyEvent, SafetyMonitor, SensorReading};
 

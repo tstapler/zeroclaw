@@ -28,34 +28,48 @@ use tokio::sync::{broadcast, RwLock};
 #[derive(Debug, Clone)]
 pub enum SafetyEvent {
     /// Obstacle detected, movement blocked
-    ObstacleDetected { distance: f64, angle: u16 },
+    ObstacleDetected {
+        /// Distance to the detected obstacle in meters
+        distance: f64,
+        /// Angle of the detected obstacle in degrees
+        angle: u16,
+    },
     /// Emergency stop triggered
-    EmergencyStop { reason: String },
-    /// Watchdog timeout - no activity
+    EmergencyStop {
+        /// Reason for the emergency stop
+        reason: String,
+    },
+    /// Watchdog timeout - no activity detected for the configured duration
     WatchdogTimeout,
-    /// Movement approved
+    /// Movement request was approved by the safety system
     MovementApproved,
-    /// Movement denied with reason
-    MovementDenied { reason: String },
-    /// Bump sensor triggered
-    BumpDetected { sensor: String },
-    /// System recovered, ready to move again
+    /// Movement request was denied by the safety system
+    MovementDenied {
+        /// Reason why movement was denied
+        reason: String,
+    },
+    /// Bump sensor was triggered by a physical collision
+    BumpDetected {
+        /// Identifier of the sensor that was triggered
+        sensor: String,
+    },
+    /// Safety system has recovered and is ready to allow movement again
     Recovered,
 }
 
-/// Real-time safety state
+/// Real-time safety state shared between the monitor and tools
 pub struct SafetyState {
-    /// Is it safe to move?
+    /// Whether it is currently safe to move the robot
     pub can_move: AtomicBool,
-    /// Emergency stop active?
+    /// Whether the emergency stop is currently active
     pub estop_active: AtomicBool,
-    /// Last movement command timestamp (ms since epoch)
+    /// Timestamp of the last movement command (ms since Unix epoch)
     pub last_command_ms: AtomicU64,
-    /// Current minimum distance to obstacle
+    /// Current minimum distance to an obstacle in any direction (meters)
     pub min_obstacle_distance: RwLock<f64>,
-    /// Reason movement is blocked (if any)
+    /// Human-readable reason why movement is currently blocked
     pub block_reason: RwLock<Option<String>>,
-    /// Speed multiplier based on proximity (0.0 - 1.0)
+    /// Current maximum speed multiplier based on proximity to obstacles (0.0 - 1.0)
     pub speed_limit: RwLock<f64>,
 }
 
@@ -72,7 +86,7 @@ impl Default for SafetyState {
     }
 }
 
-/// Safety monitor - runs as background task
+/// Safety monitor that runs as a background task to enforce safety rules
 pub struct SafetyMonitor {
     config: SafetyConfig,
     state: Arc<SafetyState>,
@@ -81,6 +95,7 @@ pub struct SafetyMonitor {
 }
 
 impl SafetyMonitor {
+    /// Create a new SafetyMonitor and an event receiver
     pub fn new(config: SafetyConfig) -> (Self, broadcast::Receiver<SafetyEvent>) {
         let (event_tx, event_rx) = broadcast::channel(64);
         let monitor = Self {
@@ -92,10 +107,12 @@ impl SafetyMonitor {
         (monitor, event_rx)
     }
 
+    /// Get a handle to the shared safety state
     pub fn state(&self) -> Arc<SafetyState> {
         self.state.clone()
     }
 
+    /// Subscribe to safety events
     pub fn subscribe(&self) -> broadcast::Receiver<SafetyEvent> {
         self.event_tx.subscribe()
     }
@@ -329,22 +346,39 @@ impl SafetyMonitor {
     }
 }
 
-/// Sensor readings fed to safety monitor
+/// Sensor readings fed to the safety monitor from hardware loops
 #[derive(Debug, Clone)]
 pub enum SensorReading {
-    Lidar { distance: f64, angle: u16 },
-    Bump { sensor: String },
-    Estop { pressed: bool },
+    /// LIDAR obstacle detection
+    Lidar {
+        /// Distance to obstacle in meters
+        distance: f64,
+        /// Angle of obstacle in degrees (0-359)
+        angle: u16,
+    },
+    /// Physical bump sensor trigger
+    Bump {
+        /// Sensor name/ID
+        sensor: String,
+    },
+    /// Hardware emergency stop button state
+    Estop {
+        /// Whether the button is currently pressed
+        pressed: bool,
+    },
 }
 
-/// Safety-aware drive wrapper
-/// Wraps the drive tool to enforce safety limits
+/// Safety-aware drive wrapper that enforces safety limits
+///
+/// This wraps any tool implementing the `Tool` trait (typically `DriveTool`)
+/// and checks movement requests against the `SafetyMonitor` before execution.
 pub struct SafeDrive {
     inner_drive: Arc<dyn crate::traits::Tool>,
     safety: Arc<SafetyMonitor>,
 }
 
 impl SafeDrive {
+    /// Create a new SafeDrive wrapper
     pub fn new(drive: Arc<dyn crate::traits::Tool>, safety: Arc<SafetyMonitor>) -> Self {
         Self {
             inner_drive: drive,

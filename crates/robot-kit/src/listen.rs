@@ -10,12 +10,17 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
+/// Listen Tool for speech-to-text
+///
+/// This tool records audio from the microphone and transcribes it
+/// to text using a local Whisper model.
 pub struct ListenTool {
     config: RobotConfig,
     recordings_dir: PathBuf,
 }
 
 impl ListenTool {
+    /// Create a new ListenTool with the given configuration
     pub fn new(config: RobotConfig) -> Self {
         let recordings_dir = directories::UserDirs::new()
             .map(|d| d.home_dir().join(".zeroclaw/recordings"))

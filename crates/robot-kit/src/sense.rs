@@ -11,30 +11,37 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-/// LIDAR scan result
+/// LIDAR scan result containing 360-degree range data
 #[derive(Debug, Clone)]
 pub struct LidarScan {
-    /// Distances in meters, 360 values (1 per degree)
+    /// Distances in meters, 360 values (one per degree, starting at 0° forward)
     pub ranges: Vec<f64>,
-    /// Minimum distance and its angle
+    /// Nearest detected obstacle: (distance_in_meters, angle_in_degrees)
     pub nearest: (f64, u16),
-    /// Is path clear in forward direction (±30°)?
+    /// Whether the path is clear in the forward direction (typically ±30°)
     pub forward_clear: bool,
 }
 
-/// Motion detection result
+/// Motion detection result from PIR sensors
 #[derive(Debug, Clone)]
 pub struct MotionResult {
+    /// Whether any motion was detected
     pub detected: bool,
+    /// List of GPIO pins that triggered the motion detection
     pub sensors_triggered: Vec<u8>,
 }
 
+/// Sense Tool for environmental awareness
+///
+/// This tool provides access to LIDAR scans, motion detection,
+/// and ultrasonic distance measurements.
 pub struct SenseTool {
     config: RobotConfig,
     last_scan: Arc<Mutex<Option<LidarScan>>>,
 }
 
 impl SenseTool {
+    /// Create a new SenseTool with the given configuration
     pub fn new(config: RobotConfig) -> Self {
         Self {
             config,

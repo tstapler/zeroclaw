@@ -177,7 +177,10 @@ impl DriveBackend for SerialDrive {
     }
 }
 
-/// Main Drive Tool
+/// Main Drive Tool for robot movement
+///
+/// This tool supports omni-directional movement including forward,
+/// backward, strafe left/right, and in-place rotation.
 pub struct DriveTool {
     config: RobotConfig,
     backend: Arc<dyn DriveBackend>,
@@ -185,6 +188,7 @@ pub struct DriveTool {
 }
 
 impl DriveTool {
+    /// Create a new DriveTool with the given configuration
     pub fn new(config: RobotConfig) -> Self {
         let backend: Arc<dyn DriveBackend> = match config.drive.backend.as_str() {
             "ros2" => Arc::new(Ros2Drive {

@@ -112,7 +112,7 @@ pub trait Tool: Send + Sync {
     /// Arguments are passed as JSON matching the parameters_schema.
     async fn execute(&self, args: Value) -> anyhow::Result<ToolResult>;
 
-    /// Get the full specification for LLM registration
+    /// Get the full tool specification for LLM registration
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: self.name().to_string(),

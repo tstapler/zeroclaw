@@ -10,19 +10,29 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
-/// Predefined LED expressions
+/// Predefined LED expressions for the robot's "face"
 #[derive(Debug, Clone, Copy)]
 pub enum Expression {
-    Happy,     // :)
-    Sad,       // :(
-    Surprised, // :O
-    Thinking,  // :?
-    Sleepy,    // -_-
-    Excited,   // ^_^
-    Love,      // <3 <3
-    Angry,     // >:(
-    Confused,  // @_@
-    Wink,      // ;)
+    /// Happy face (smiley)
+    Happy,
+    /// Sad face (frown)
+    Sad,
+    /// Surprised face
+    Surprised,
+    /// Thinking/pondering face
+    Thinking,
+    /// Sleepy/tired face
+    Sleepy,
+    /// Excited/happy face
+    Excited,
+    /// Love/heart eyes
+    Love,
+    /// Angry/mad face
+    Angry,
+    /// Confused face
+    Confused,
+    /// Winking face
+    Wink,
 }
 
 impl Expression {
@@ -114,6 +124,10 @@ impl Expression {
     }
 }
 
+/// Emote Tool for LED expressions and sound effects
+///
+/// This tool allows the robot to express emotions through an LED matrix
+/// and synchronized sound effects, making it more engaging for users.
 pub struct EmoteTool {
     #[allow(dead_code)]
     config: RobotConfig,
@@ -121,6 +135,7 @@ pub struct EmoteTool {
 }
 
 impl EmoteTool {
+    /// Create a new EmoteTool with the given configuration
     pub fn new(config: RobotConfig) -> Self {
         let sounds_dir = directories::UserDirs::new()
             .map(|d| d.home_dir().join(".zeroclaw/sounds"))
