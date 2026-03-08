@@ -210,7 +210,7 @@ impl Tool for ContentSearchTool {
         let workspace = &self.security.workspace_dir;
         let resolved_path = workspace.join(search_path);
 
-        let resolved_canon = match std::fs::canonicalize(&resolved_path) {
+        let resolved_canon = match tokio::fs::canonicalize(&resolved_path).await {
             Ok(p) => p,
             Err(e) => {
                 return Ok(ToolResult {
@@ -314,8 +314,9 @@ impl Tool for ContentSearchTool {
         let raw_stdout = String::from_utf8_lossy(&output.stdout);
 
         // --- Parse and format output ---
-        let workspace_canon =
-            std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.clone());
+        let workspace_canon = tokio::fs::canonicalize(workspace)
+            .await
+            .unwrap_or_else(|_| workspace.clone());
 
         let formatted = if self.has_rg {
             format_rg_output(&raw_stdout, &workspace_canon, output_mode, max_results)
