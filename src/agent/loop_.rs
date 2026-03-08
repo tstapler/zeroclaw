@@ -2752,14 +2752,24 @@ pub async fn run(
     });
 
     // ── Hardware RAG (datasheet retrieval when peripherals + datasheet_dir) ──
-    let hardware_rag: Option<crate::rag::HardwareRag> = config
-        .peripherals
-        .datasheet_dir
-        .as_ref()
-        .filter(|d| !d.trim().is_empty())
-        .map(|dir| crate::rag::HardwareRag::load(&config.workspace_dir, dir.trim()))
-        .and_then(Result::ok)
-        .filter(|r: &crate::rag::HardwareRag| !r.is_empty());
+    let hardware_rag: Option<crate::rag::HardwareRag> = {
+        if let Some(dir) = config
+            .peripherals
+            .datasheet_dir
+            .as_ref()
+            .filter(|d| !d.trim().is_empty())
+        {
+            let workspace_dir = config.workspace_dir.clone();
+            let dir = dir.trim().to_string();
+            tokio::task::spawn_blocking(move || crate::rag::HardwareRag::load(&workspace_dir, &dir))
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("Hardware RAG task panicked")))
+                .ok()
+                .filter(|r| !r.is_empty())
+        } else {
+            None
+        }
+    };
     if let Some(ref rag) = hardware_rag {
         tracing::info!(chunks = rag.len(), "Hardware RAG loaded");
     }
@@ -3199,14 +3209,24 @@ pub async fn process_message(config: Config, message: &str) -> Result<String> {
         &provider_runtime_options,
     )?;
 
-    let hardware_rag: Option<crate::rag::HardwareRag> = config
-        .peripherals
-        .datasheet_dir
-        .as_ref()
-        .filter(|d| !d.trim().is_empty())
-        .map(|dir| crate::rag::HardwareRag::load(&config.workspace_dir, dir.trim()))
-        .and_then(Result::ok)
-        .filter(|r: &crate::rag::HardwareRag| !r.is_empty());
+    let hardware_rag: Option<crate::rag::HardwareRag> = {
+        if let Some(dir) = config
+            .peripherals
+            .datasheet_dir
+            .as_ref()
+            .filter(|d| !d.trim().is_empty())
+        {
+            let workspace_dir = config.workspace_dir.clone();
+            let dir = dir.trim().to_string();
+            tokio::task::spawn_blocking(move || crate::rag::HardwareRag::load(&workspace_dir, &dir))
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("Hardware RAG task panicked")))
+                .ok()
+                .filter(|r| !r.is_empty())
+        } else {
+            None
+        }
+    };
     let board_names: Vec<String> = config
         .peripherals
         .boards
