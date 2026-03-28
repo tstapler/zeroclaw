@@ -16,7 +16,6 @@
 //! [`all_tools_with_runtime`]. See `AGENTS.md` §7.3 for the full change playbook.
 
 pub mod browser;
-pub mod browser_open;
 pub mod cli_discovery;
 pub mod composio;
 pub mod content_search;
@@ -29,9 +28,11 @@ pub mod cron_update;
 pub mod delegate;
 pub mod file_edit;
 pub mod file_read;
+pub mod file_remove;
 pub mod file_write;
 pub mod git_operations;
 pub mod glob_search;
+pub mod mcp;
 pub mod hardware_board_info;
 pub mod hardware_memory_map;
 pub mod hardware_memory_read;
@@ -48,11 +49,12 @@ pub mod schedule;
 pub mod schema;
 pub mod screenshot;
 pub mod shell;
+pub mod status_update;
+pub mod skills;
 pub mod traits;
 pub mod web_search_tool;
 
 pub use browser::{BrowserTool, ComputerUseConfig};
-pub use browser_open::BrowserOpenTool;
 pub use composio::ComposioTool;
 pub use content_search::ContentSearchTool;
 pub use cron_add::CronAddTool;
@@ -64,12 +66,10 @@ pub use cron_update::CronUpdateTool;
 pub use delegate::DelegateTool;
 pub use file_edit::FileEditTool;
 pub use file_read::FileReadTool;
+pub use file_remove::FileRemoveTool;
 pub use file_write::FileWriteTool;
 pub use git_operations::GitOperationsTool;
 pub use glob_search::GlobSearchTool;
-pub use hardware_board_info::HardwareBoardInfoTool;
-pub use hardware_memory_map::HardwareMemoryMapTool;
-pub use hardware_memory_read::HardwareMemoryReadTool;
 pub use http_request::HttpRequestTool;
 pub use image_info::ImageInfoTool;
 pub use memory_forget::MemoryForgetTool;
@@ -202,6 +202,7 @@ pub fn all_tools_with_runtime(
         Arc::new(ShellTool::new(security.clone(), runtime)),
         Arc::new(FileReadTool::new(security.clone())),
         Arc::new(FileWriteTool::new(security.clone())),
+        Arc::new(FileRemoveTool::new(security.clone())),
         Arc::new(FileEditTool::new(security.clone())),
         Arc::new(GlobSearchTool::new(security.clone())),
         Arc::new(ContentSearchTool::new(security.clone())),
@@ -213,7 +214,7 @@ pub fn all_tools_with_runtime(
         Arc::new(CronRunsTool::new(config.clone())),
         Arc::new(MemoryStoreTool::new(memory.clone(), security.clone())),
         Arc::new(MemoryRecallTool::new(memory.clone())),
-        Arc::new(MemoryForgetTool::new(memory, security.clone())),
+        Arc::new(MemoryForgetTool::new(memory.clone(), security.clone())),
         Arc::new(ScheduleTool::new(security.clone(), root_config.clone())),
         Arc::new(ModelRoutingConfigTool::new(
             config.clone(),
@@ -228,15 +229,17 @@ pub fn all_tools_with_runtime(
             security.clone(),
             workspace_dir.to_path_buf(),
         )),
+        Arc::new(status_update::StatusUpdateTool::new()),
+        Arc::new(skills::SkillDeveloperTool::new(
+            security.clone(),
+            workspace_dir.to_path_buf(),
+        )),
     ];
 
+    let chromium_manager = Arc::new(crate::web_engine::ChromiumManager::new());
+
     if browser_config.enabled {
-        // Add legacy browser_open tool for simple URL opening
-        tool_arcs.push(Arc::new(BrowserOpenTool::new(
-            security.clone(),
-            browser_config.allowed_domains.clone(),
-        )));
-        // Add full browser automation tool (pluggable backend)
+        // Add full browser automation tool (unified CDP + launcher)
         tool_arcs.push(Arc::new(BrowserTool::new_with_backend(
             security.clone(),
             browser_config.allowed_domains.clone(),
@@ -254,6 +257,7 @@ pub fn all_tools_with_runtime(
                 max_coordinate_x: browser_config.computer_use.max_coordinate_x,
                 max_coordinate_y: browser_config.computer_use.max_coordinate_y,
             },
+            chromium_manager,
         )));
     }
 
@@ -306,6 +310,7 @@ pub fn all_tools_with_runtime(
         let parent_tools = Arc::new(tool_arcs.clone());
         let delegate_tool = DelegateTool::new_with_options(
             delegate_agents,
+            memory.clone(),
             delegate_fallback_credential,
             security.clone(),
             crate::providers::ProviderRuntimeOptions {
@@ -316,6 +321,11 @@ pub fn all_tools_with_runtime(
                     .map(std::path::PathBuf::from),
                 secrets_encrypt: root_config.secrets.encrypt,
                 reasoning_enabled: root_config.runtime.reasoning_enabled,
+                cli_path: None,
+                cli_timeout_secs: None,
+                cli_allowed_tools: None,
+                cli_mcp_servers: None,
+                cli_provider_overrides: std::collections::HashMap::new(),
             },
         )
         .with_parent_tools(parent_tools)
@@ -381,7 +391,7 @@ mod tests {
             &cfg,
         );
         let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
-        assert!(!names.contains(&"browser_open"));
+        assert!(!names.contains(&"browser"));
         assert!(names.contains(&"schedule"));
         assert!(names.contains(&"model_routing_config"));
         assert!(names.contains(&"pushover"));
@@ -422,7 +432,7 @@ mod tests {
             &cfg,
         );
         let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
-        assert!(names.contains(&"browser_open"));
+        assert!(names.contains(&"browser"));
         assert!(names.contains(&"content_search"));
         assert!(names.contains(&"model_routing_config"));
         assert!(names.contains(&"pushover"));

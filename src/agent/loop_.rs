@@ -1,3 +1,8 @@
+use crate::agent::conversation::{
+    build_native_assistant_history, build_native_assistant_history_from_parsed_calls,
+    ConversationManager,
+};
+use crate::agent::dispatcher::ParsedToolCall;
 use crate::approval::{ApprovalManager, ApprovalRequest, ApprovalResponse};
 use crate::config::Config;
 use crate::memory::{self, Memory, MemoryCategory};
@@ -143,99 +148,6 @@ fn autosave_memory_key(prefix: &str) -> String {
     format!("{prefix}_{}", Uuid::new_v4())
 }
 
-/// Trim conversation history to prevent unbounded growth.
-/// Preserves the system prompt (first message if role=system) and the most recent messages.
-fn trim_history(history: &mut Vec<ChatMessage>, max_history: usize) {
-    // Nothing to trim if within limit
-    let has_system = history.first().map_or(false, |m| m.role == "system");
-    let non_system_count = if has_system {
-        history.len() - 1
-    } else {
-        history.len()
-    };
-
-    if non_system_count <= max_history {
-        return;
-    }
-
-    let start = if has_system { 1 } else { 0 };
-    let to_remove = non_system_count - max_history;
-    history.drain(start..start + to_remove);
-}
-
-fn build_compaction_transcript(messages: &[ChatMessage]) -> String {
-    let mut transcript = String::new();
-    for msg in messages {
-        let role = msg.role.to_uppercase();
-        let _ = writeln!(transcript, "{role}: {}", msg.content.trim());
-    }
-
-    if transcript.chars().count() > COMPACTION_MAX_SOURCE_CHARS {
-        truncate_with_ellipsis(&transcript, COMPACTION_MAX_SOURCE_CHARS)
-    } else {
-        transcript
-    }
-}
-
-fn apply_compaction_summary(
-    history: &mut Vec<ChatMessage>,
-    start: usize,
-    compact_end: usize,
-    summary: &str,
-) {
-    let summary_msg = ChatMessage::assistant(format!("[Compaction summary]\n{}", summary.trim()));
-    history.splice(start..compact_end, std::iter::once(summary_msg));
-}
-
-async fn auto_compact_history(
-    history: &mut Vec<ChatMessage>,
-    provider: &dyn Provider,
-    model: &str,
-    max_history: usize,
-) -> Result<bool> {
-    let has_system = history.first().map_or(false, |m| m.role == "system");
-    let non_system_count = if has_system {
-        history.len().saturating_sub(1)
-    } else {
-        history.len()
-    };
-
-    if non_system_count <= max_history {
-        return Ok(false);
-    }
-
-    let start = if has_system { 1 } else { 0 };
-    let keep_recent = COMPACTION_KEEP_RECENT_MESSAGES.min(non_system_count);
-    let compact_count = non_system_count.saturating_sub(keep_recent);
-    if compact_count == 0 {
-        return Ok(false);
-    }
-
-    let compact_end = start + compact_count;
-    let to_compact: Vec<ChatMessage> = history[start..compact_end].to_vec();
-    let transcript = build_compaction_transcript(&to_compact);
-
-    let summarizer_system = "You are a conversation compaction engine. Summarize older chat history into concise context for future turns. Preserve: user preferences, commitments, decisions, unresolved tasks, key facts. Omit: filler, repeated chit-chat, verbose tool logs. Output plain text bullet points only.";
-
-    let summarizer_user = format!(
-        "Summarize the following conversation history for context preservation. Keep it short (max 12 bullet points).\n\n{}",
-        transcript
-    );
-
-    let summary_raw = provider
-        .chat_with_system(Some(summarizer_system), &summarizer_user, model, 0.2)
-        .await
-        .unwrap_or_else(|_| {
-            // Fallback to deterministic local truncation when summarization fails.
-            truncate_with_ellipsis(&transcript, COMPACTION_MAX_SUMMARY_CHARS)
-        });
-
-    let summary = truncate_with_ellipsis(&summary_raw, COMPACTION_MAX_SUMMARY_CHARS);
-    apply_compaction_summary(history, start, compact_end, &summary);
-
-    Ok(true)
-}
-
 /// Build context preamble by searching memory for relevant entries.
 /// Entries with a hybrid score below `min_relevance_score` are dropped to
 /// prevent unrelated memories from bleeding into the conversation.
@@ -255,7 +167,7 @@ async fn build_context(mem: &dyn Memory, user_msg: &str, min_relevance_score: f6
         if !relevant.is_empty() {
             context.push_str("[Memory context]\n");
             for entry in &relevant {
-                if memory::is_assistant_autosave_key(&entry.key) {
+                if memory::is_internal_memory_key(&entry.key) {
                     continue;
                 }
                 let _ = writeln!(context, "- {}: {}", entry.key, entry.content);
@@ -404,8 +316,24 @@ fn parse_tool_call_value(value: &serde_json::Value) -> Option<ParsedToolCall> {
         return None;
     }
 
-    let arguments =
+    let mut arguments =
         parse_arguments_value(value.get("arguments").or_else(|| value.get("parameters")));
+
+    // Fallback: If arguments is empty and this is a flat JSON structure,
+    // extract all other keys as arguments. This handles cases where the LLM
+    // hallucinates the schema and omits the "arguments" wrapper.
+    if arguments.is_object() && arguments.as_object().unwrap().is_empty() && value.is_object() {
+        let mut flat_args = serde_json::Map::new();
+        for (k, v) in value.as_object().unwrap() {
+            if k != "name" && k != "id" && k != "type" && k != "tool_call_id" {
+                flat_args.insert(k.clone(), v.clone());
+            }
+        }
+        if !flat_args.is_empty() {
+            arguments = serde_json::Value::Object(flat_args);
+        }
+    }
+
     Some(ParsedToolCall {
         name,
         arguments,
@@ -452,6 +380,9 @@ fn is_xml_meta_tag(tag: &str) -> bool {
             | "toolcall"
             | "tool-call"
             | "invoke"
+            | "parameter"
+            | "minimax:tool_call"
+            | "minimax:toolcall"
             | "thinking"
             | "thought"
             | "analysis"
@@ -462,7 +393,10 @@ fn is_xml_meta_tag(tag: &str) -> bool {
 
 /// Match opening XML tags: `<tag_name>`.  Does NOT use backreferences.
 static XML_OPEN_TAG_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"<([a-zA-Z_][a-zA-Z0-9_-]*)>").unwrap());
+    LazyLock::new(|| Regex::new(r"<([a-zA-Z_][a-zA-Z0-9_:-]*)(?:\s+[^>]*)?>").unwrap());
+
+static MINIMAX_WRAPPER_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?is)</?minimax:tool[_-]?call\b[^>]*>"#).unwrap());
 
 /// MiniMax XML invoke format:
 /// `<invoke name="shell"><parameter name="command">pwd</parameter></invoke>`
@@ -488,13 +422,27 @@ fn extract_xml_pairs(input: &str) -> Vec<(&str, &str)> {
         let tag_name = open_cap.get(1).unwrap().as_str();
         let open_end = search_start + full_open.end();
 
+        // For closing tags, we ignore any namespace prefix if the tag matches
         let closing_tag = format!("</{tag_name}>");
         if let Some(close_pos) = input[open_end..].find(&closing_tag) {
             let inner = &input[open_end..open_end + close_pos];
             results.push((tag_name, inner.trim()));
             search_start = open_end + close_pos + closing_tag.len();
         } else {
-            search_start = open_end;
+            // Also try closing tag without namespace if the opening had one
+            let base_tag = if let Some(colon_idx) = tag_name.find(':') {
+                &tag_name[colon_idx + 1..]
+            } else {
+                tag_name
+            };
+            let alt_closing = format!("</{base_tag}>");
+            if let Some(close_pos) = input[open_end..].find(&alt_closing) {
+                let inner = &input[open_end..open_end + close_pos];
+                results.push((tag_name, inner.trim()));
+                search_start = open_end + close_pos + alt_closing.len();
+            } else {
+                search_start = open_end;
+            }
         }
     }
     results
@@ -651,14 +599,8 @@ fn parse_minimax_invoke_calls(response: &str) -> Option<(String, Vec<ParsedToolC
         text_parts.push(after.to_string());
     }
 
-    let text = text_parts
-        .join("\n")
-        .replace("<minimax:tool_call>", "")
-        .replace("</minimax:tool_call>", "")
-        .replace("<minimax:toolcall>", "")
-        .replace("</minimax:toolcall>", "")
-        .trim()
-        .to_string();
+    let joined = text_parts.join("\n");
+    let text = MINIMAX_WRAPPER_RE.replace_all(&joined, "").trim().to_string();
 
     Some((text, calls))
 }
@@ -1367,9 +1309,13 @@ fn parse_tool_calls(response: &str) -> (String, Vec<ParsedToolCall>) {
             }
 
             if !parsed_any {
-                tracing::warn!(
-                    "Malformed <tool_call>: expected tool-call object in tag body (JSON/XML/GLM)"
-                );
+                let inner_trimmed = inner.trim();
+                if !inner_trimmed.is_empty() {
+                    tracing::warn!(
+                        body = %inner_trimmed,
+                        "Malformed <tool_call>: expected tool-call object in tag body (JSON/XML/GLM)"
+                    );
+                }
             }
 
             remaining = &after_open[close_idx + close_tag.len()..];
@@ -1669,80 +1615,6 @@ fn parse_structured_tool_calls(tool_calls: &[ToolCall]) -> Vec<ParsedToolCall> {
 /// Build assistant history entry in JSON format for native tool-call APIs.
 /// `convert_messages` in the OpenRouter provider parses this JSON to reconstruct
 /// the proper `NativeMessage` with structured `tool_calls`.
-fn build_native_assistant_history(
-    text: &str,
-    tool_calls: &[ToolCall],
-    reasoning_content: Option<&str>,
-) -> String {
-    let calls_json: Vec<serde_json::Value> = tool_calls
-        .iter()
-        .map(|tc| {
-            serde_json::json!({
-                "id": tc.id,
-                "name": tc.name,
-                "arguments": tc.arguments,
-            })
-        })
-        .collect();
-
-    let content = if text.trim().is_empty() {
-        serde_json::Value::Null
-    } else {
-        serde_json::Value::String(text.trim().to_string())
-    };
-
-    let mut obj = serde_json::json!({
-        "content": content,
-        "tool_calls": calls_json,
-    });
-
-    if let Some(rc) = reasoning_content {
-        obj.as_object_mut().unwrap().insert(
-            "reasoning_content".to_string(),
-            serde_json::Value::String(rc.to_string()),
-        );
-    }
-
-    obj.to_string()
-}
-
-fn build_native_assistant_history_from_parsed_calls(
-    text: &str,
-    tool_calls: &[ParsedToolCall],
-    reasoning_content: Option<&str>,
-) -> Option<String> {
-    let calls_json = tool_calls
-        .iter()
-        .map(|tc| {
-            Some(serde_json::json!({
-                "id": tc.tool_call_id.clone()?,
-                "name": tc.name,
-                "arguments": serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".to_string()),
-            }))
-        })
-        .collect::<Option<Vec<_>>>()?;
-
-    let content = if text.trim().is_empty() {
-        serde_json::Value::Null
-    } else {
-        serde_json::Value::String(text.trim().to_string())
-    };
-
-    let mut obj = serde_json::json!({
-        "content": content,
-        "tool_calls": calls_json,
-    });
-
-    if let Some(rc) = reasoning_content {
-        obj.as_object_mut().unwrap().insert(
-            "reasoning_content".to_string(),
-            serde_json::Value::String(rc.to_string()),
-        );
-    }
-
-    Some(obj.to_string())
-}
-
 fn build_assistant_history_with_tool_calls(text: &str, tool_calls: &[ToolCall]) -> String {
     let mut parts = Vec::new();
 
@@ -1762,13 +1634,6 @@ fn build_assistant_history_with_tool_calls(text: &str, tool_calls: &[ToolCall]) 
     }
 
     parts.join("\n")
-}
-
-#[derive(Debug, Clone)]
-struct ParsedToolCall {
-    name: String,
-    arguments: serde_json::Value,
-    tool_call_id: Option<String>,
 }
 
 #[derive(Debug)]
@@ -1792,7 +1657,7 @@ pub(crate) fn is_tool_loop_cancelled(err: &anyhow::Error) -> bool {
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn agent_turn(
     provider: &dyn Provider,
-    history: &mut Vec<ChatMessage>,
+    conversation_manager: &mut ConversationManager,
     tools_registry: &[Box<dyn Tool>],
     observer: &dyn Observer,
     provider_name: &str,
@@ -1804,7 +1669,7 @@ pub(crate) async fn agent_turn(
 ) -> Result<String> {
     run_tool_call_loop(
         provider,
-        history,
+        conversation_manager,
         tools_registry,
         observer,
         provider_name,
@@ -1819,6 +1684,7 @@ pub(crate) async fn agent_turn(
         None,
         None,
         &[],
+        None,
     )
     .await
 }
@@ -1994,7 +1860,7 @@ async fn execute_tools_sequential(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_tool_call_loop(
     provider: &dyn Provider,
-    history: &mut Vec<ChatMessage>,
+    conversation_manager: &mut ConversationManager,
     tools_registry: &[Box<dyn Tool>],
     observer: &dyn Observer,
     provider_name: &str,
@@ -2009,6 +1875,7 @@ pub(crate) async fn run_tool_call_loop(
     on_delta: Option<tokio::sync::mpsc::Sender<String>>,
     hooks: Option<&crate::hooks::HookRunner>,
     excluded_tools: &[String],
+    initial_message_override: Option<ChatMessage>,
 ) -> Result<String> {
     let max_iterations = if max_tool_iterations == 0 {
         DEFAULT_MAX_TOOL_ITERATIONS
@@ -2016,9 +1883,21 @@ pub(crate) async fn run_tool_call_loop(
         max_tool_iterations
     };
 
+    let allowed_tools = provider.allowed_tools();
     let tool_specs: Vec<crate::tools::ToolSpec> = tools_registry
         .iter()
-        .filter(|tool| !excluded_tools.iter().any(|ex| ex == tool.name()))
+        .filter(|tool| {
+            let name = tool.name();
+            // 1. Must not be explicitly excluded by the caller
+            if excluded_tools.iter().any(|ex| ex == name) {
+                return false;
+            }
+            // 2. If provider defines an allowlist, tool must be in it
+            if let Some(ref allowed) = allowed_tools {
+                return allowed.iter().any(|a: &String| a == name);
+            }
+            true
+        })
         .map(|tool| tool.spec())
         .collect();
     let use_native_tools = provider.supports_native_tools() && !tool_specs.is_empty();
@@ -2033,7 +1912,38 @@ pub(crate) async fn run_tool_call_loop(
             return Err(ToolLoopCancelled.into());
         }
 
-        let image_marker_count = multimodal::count_image_markers(history);
+        // Use initial_message_override for the very first LLM call if provided.
+        // This allows providing context (like RAG) that shouldn't be persisted.
+        let mut loop_history = if iteration == 0 {
+            let mut h = if let Some(ref override_msg) = initial_message_override {
+                let mut h = conversation_manager.history().to_vec();
+                if let Some(last) = h.last_mut() {
+                    if last.role == "user" {
+                        *last = override_msg.clone();
+                    }
+                }
+                h
+            } else {
+                conversation_manager.history().to_vec()
+            };
+
+            // For non-native providers, inject tool definitions into the user message
+            // if not already present in the system prompt.
+            if !use_native_tools && !tool_specs.is_empty() {
+                let has_system_tools = h.iter().any(|m| m.role == "system" && m.content.contains("## Tool Use Protocol"));
+                if !has_system_tools {
+                    if let Some(last_user) = h.iter_mut().rfind(|m| m.role == "user") {
+                        let instructions = build_tool_instructions(tools_registry);
+                        last_user.content = format!("{}\n\n{}", last_user.content, instructions);
+                    }
+                }
+            }
+            h
+        } else {
+            conversation_manager.history().to_vec()
+        };
+
+        let image_marker_count = multimodal::count_image_markers(&loop_history);
         if image_marker_count > 0 && !provider.supports_vision() {
             return Err(ProviderCapabilityError {
                 provider: provider_name.to_string(),
@@ -2046,7 +1956,7 @@ pub(crate) async fn run_tool_call_loop(
         }
 
         let prepared_messages =
-            multimodal::prepare_messages_for_provider(history, multimodal_config).await?;
+            multimodal::prepare_messages_for_provider(&mut loop_history, multimodal_config).await?;
 
         // ── Progress: LLM thinking ────────────────────────────
         if let Some(ref tx) = on_delta {
@@ -2061,7 +1971,7 @@ pub(crate) async fn run_tool_call_loop(
         observer.record_event(&ObserverEvent::LlmRequest {
             provider: provider_name.to_string(),
             model: model.to_string(),
-            messages_count: history.len(),
+            messages_count: loop_history.len(),
         });
         runtime_trace::record_event(
             "llm_request",
@@ -2073,7 +1983,7 @@ pub(crate) async fn run_tool_call_loop(
             None,
             serde_json::json!({
                 "iteration": iteration + 1,
-                "messages_count": history.len(),
+                "messages_count": loop_history.len(),
             }),
         );
 
@@ -2081,7 +1991,7 @@ pub(crate) async fn run_tool_call_loop(
 
         // Fire void hook before LLM call
         if let Some(hooks) = hooks {
-            hooks.fire_llm_input(history, model).await;
+            hooks.fire_llm_input(&mut loop_history, model).await;
         }
 
         // Unified path via Provider::chat so provider-specific native tool logic
@@ -2110,7 +2020,7 @@ pub(crate) async fn run_tool_call_loop(
             chat_future.await
         };
 
-        let (response_text, parsed_text, tool_calls, assistant_history_content, native_tool_calls) =
+        let (response_text, parsed_text, tool_calls, assistant_history_content, native_tool_calls, parse_issue) =
             match chat_result {
                 Ok(resp) => {
                     let (resp_input_tokens, resp_output_tokens) = resp
@@ -2145,8 +2055,8 @@ pub(crate) async fn run_tool_call_loop(
                         calls = fallback_calls;
                     }
 
-                    if let Some(parse_issue) = detect_tool_call_parse_issue(&response_text, &calls)
-                    {
+                    let parse_issue = detect_tool_call_parse_issue(&response_text, &calls);
+                    if let Some(ref issue) = parse_issue {
                         runtime_trace::record_event(
                             "tool_call_parse_issue",
                             Some(channel_name),
@@ -2154,7 +2064,7 @@ pub(crate) async fn run_tool_call_loop(
                             Some(model),
                             Some(&turn_id),
                             Some(false),
-                            Some(&parse_issue),
+                            Some(issue),
                             serde_json::json!({
                                 "iteration": iteration + 1,
                                 "response_excerpt": truncate_with_ellipsis(
@@ -2206,6 +2116,19 @@ pub(crate) async fn run_tool_call_loop(
                         )
                     };
 
+                    // Show reasoning/thinking content if available
+                    if let Some(ref reasoning) = reasoning_content {
+                        if !silent {
+                            println!("\n\u{1f9e0} Thinking:\n{}\n", reasoning);
+                        }
+                    }
+
+                    // Update native session ID if provider emitted one
+                    if let Some(native_id) = provider.native_session_id() {
+                        let len = provider.native_session_len();
+                        conversation_manager.set_native_session_state(Some(native_id), len);
+                    }
+
                     let native_calls = resp.tool_calls;
                     (
                         response_text,
@@ -2213,6 +2136,7 @@ pub(crate) async fn run_tool_call_loop(
                         calls,
                         assistant_history_content,
                         native_calls,
+                        parse_issue,
                     )
                 }
                 Err(e) => {
@@ -2263,6 +2187,30 @@ pub(crate) async fn run_tool_call_loop(
         }
 
         if tool_calls.is_empty() {
+            // Check for parse issues before exiting. If there was a suspected tool call
+            // that failed to parse, trigger a reflection turn to let the model self-correct.
+            if let Some(issue) = parse_issue {
+                let reflection_prompt = format!(
+                    "ERROR: Your previous response contained a suspected tool call that could not be parsed: {}.\n\n\
+                    Please ensure you follow the tool use protocol strictly:\n\
+                    1. Use <tool_call> tags.\n\
+                    2. Use a valid JSON object with \"name\" and \"arguments\" keys.\n\
+                    3. Do not omit the \"arguments\" object.\n\n\
+                    Please try again.",
+                    issue
+                );
+
+                tracing::warn!(%issue, "Triggering reflection turn for malformed tool call");
+                
+                if let Some(ref tx) = on_delta {
+                    let _ = tx.send(format!("\u{26a0}\u{fe0f} Tool parse error: {issue}. Triggering self-correction...\n")).await;
+                }
+
+                conversation_manager.add_message(ChatMessage::assistant(response_text)).await?;
+                conversation_manager.add_message(ChatMessage::user(reflection_prompt)).await?;
+                continue;
+            }
+
             runtime_trace::record_event(
                 "turn_final_response",
                 Some(channel_name),
@@ -2299,13 +2247,13 @@ pub(crate) async fn run_tool_call_loop(
                         break; // receiver dropped
                     }
                 }
-                if !chunk.is_empty() {
-                    let _ = tx.send(chunk).await;
-                }
+            if !chunk.is_empty() {
+                let _ = tx.send(chunk).await;
             }
-            history.push(ChatMessage::assistant(response_text.clone()));
-            return Ok(display_text);
         }
+        conversation_manager.add_message(ChatMessage::assistant(response_text.clone())).await?;
+        return Ok(display_text);
+    }
 
         // Print any text the LLM produced alongside tool calls (unless silent)
         if !silent && !display_text.is_empty() {
@@ -2568,7 +2516,7 @@ pub(crate) async fn run_tool_call_loop(
         // Native mode: use JSON-structured messages so convert_messages() can
         // reconstruct proper OpenAI-format tool_calls and tool result messages.
         // Prompt mode: use XML-based text format as before.
-        history.push(ChatMessage::assistant(assistant_history_content));
+        conversation_manager.add_message(ChatMessage::assistant(assistant_history_content)).await?;
         if native_tool_calls.is_empty() {
             let all_results_have_ids = use_native_tools
                 && !individual_results.is_empty()
@@ -2581,10 +2529,10 @@ pub(crate) async fn run_tool_call_loop(
                         "tool_call_id": tool_call_id,
                         "content": result,
                     });
-                    history.push(ChatMessage::tool(tool_msg.to_string()));
+                    conversation_manager.add_message(ChatMessage::tool(tool_msg.to_string())).await?;
                 }
             } else {
-                history.push(ChatMessage::user(format!("[Tool results]\n{tool_results}")));
+                conversation_manager.add_message(ChatMessage::user(format!("[Tool results]\n{tool_results}"))).await?;
             }
         } else {
             for (native_call, (_, result)) in
@@ -2594,7 +2542,16 @@ pub(crate) async fn run_tool_call_loop(
                     "tool_call_id": native_call.id,
                     "content": result,
                 });
-                history.push(ChatMessage::tool(tool_msg.to_string()));
+                conversation_manager.add_message(ChatMessage::tool(tool_msg.to_string())).await?;
+            }
+        }
+
+        // Auto-compaction within the tool loop to keep context bounded during long multi-step tasks.
+        if let Ok(compacted) = conversation_manager.auto_compact(provider, model).await {
+            if compacted {
+                if let Some(ref tx) = on_delta {
+                    let _ = tx.send("🧹 Auto-compaction complete\n".to_string()).await;
+                }
             }
         }
     }
@@ -2656,6 +2613,7 @@ pub async fn run(
     message: Option<String>,
     provider_override: Option<String>,
     model_override: Option<String>,
+    session_id: String,
     temperature: f64,
     peripheral_overrides: Vec<String>,
     interactive: bool,
@@ -2711,6 +2669,26 @@ pub async fn run(
         &config,
     );
 
+    // ── MCP Tool Discovery ───────────────────────────────────────
+    if let Some(ref mcp_servers) = config.runtime.cli.mcp_servers {
+        for server_cmd in mcp_servers {
+            let parts: Vec<&str> = server_cmd.split_whitespace().collect();
+            if !parts.is_empty() {
+                let cmd = parts[0];
+                let args: Vec<String> = parts[1..].iter().map(|s| s.to_string()).collect();
+                match tools::mcp::discover_mcp_tools(cmd, &args, security.clone()).await {
+                    Ok(mcp_tools) => {
+                        tracing::info!(count = mcp_tools.len(), server = cmd, "Discovered MCP tools");
+                        tools_registry.extend(mcp_tools);
+                    }
+                    Err(e) => {
+                        tracing::warn!(server = cmd, error = %e, "Failed to discover MCP tools");
+                    }
+                }
+            }
+        }
+    }
+
     let peripheral_tools: Vec<Box<dyn Tool>> =
         crate::peripherals::create_peripheral_tools(&config.peripherals).await?;
     if !peripheral_tools.is_empty() {
@@ -2727,13 +2705,18 @@ pub async fn run(
     let model_name = model_override
         .as_deref()
         .or(config.default_model.as_deref())
-        .unwrap_or("anthropic/claude-sonnet-4");
+        .unwrap_or("default");
 
     let provider_runtime_options = providers::ProviderRuntimeOptions {
         auth_profile_override: None,
         zeroclaw_dir: config.config_path.parent().map(std::path::PathBuf::from),
         secrets_encrypt: config.secrets.encrypt,
         reasoning_enabled: config.runtime.reasoning_enabled,
+        cli_path: config.runtime.cli.cli_path.clone(),
+        cli_timeout_secs: Some(config.runtime.cli.timeout_secs),
+        cli_allowed_tools: config.runtime.cli.allowed_tools.clone(),
+        cli_mcp_servers: config.runtime.cli.mcp_servers.clone(),
+        cli_provider_overrides: config.runtime.cli.providers.clone(),
     };
 
     let provider: Box<dyn Provider> = providers::create_routed_provider_with_options(
@@ -2787,6 +2770,10 @@ pub async fn run(
             "Write file contents. Use when: applying focused edits, scaffolding files, updating docs/code. Don't use when: side effects are unclear or file ownership is uncertain.",
         ),
         (
+            "file_remove",
+            "Remove a file or directory. Supports trash by default. Use when: deleting temporary files, cleaning workspace, removing redundant notes.",
+        ),
+        (
             "memory_store",
             "Save to memory. Use when: preserving durable preferences, decisions, key context. Don't use when: information is transient/noisy/sensitive without need.",
         ),
@@ -2797,6 +2784,10 @@ pub async fn run(
         (
             "memory_forget",
             "Delete a memory entry. Use when: memory is incorrect/stale or explicitly requested for removal. Don't use when: impact is uncertain.",
+        ),
+        (
+            "status_update",
+            "Provide a progress update or status report to the user. Use ALWAYS at the start of each significant step in a multi-step task.",
         ),
     ];
     tool_descs.push((
@@ -2940,14 +2931,25 @@ pub async fn run(
             format!("{context}{msg}")
         };
 
-        let mut history = vec![
-            ChatMessage::system(&system_prompt),
-            ChatMessage::user(&enriched),
-        ];
+        let mut conversation_manager = ConversationManager::new(
+            mem.clone(),
+            session_id.clone(),
+            Some(config.agent.max_history_messages),
+        );
+        // Attempt to resume previous native session
+        let _ = conversation_manager.load_from_memory().await;
+        if let Some(native_id) = conversation_manager.native_session_id() {
+            let len = conversation_manager.native_session_len();
+            provider.set_native_session_state(native_id.to_string(), len);
+        }
+
+        // Single message mode: typically starts a fresh context unless we implement session resumption here too.
+        conversation_manager.add_message(ChatMessage::system(&system_prompt)).await?;
+        conversation_manager.add_message(ChatMessage::user(&enriched)).await?;
 
         let response = run_tool_call_loop(
             provider.as_ref(),
-            &mut history,
+            &mut conversation_manager,
             &tools_registry,
             observer.as_ref(),
             provider_name,
@@ -2962,18 +2964,36 @@ pub async fn run(
             None,
             None,
             &[],
+            None,
         )
         .await?;
         final_output = response.clone();
         println!("{response}");
         observer.record_event(&ObserverEvent::TurnComplete);
     } else {
-        println!("🦀 ZeroClaw Interactive Mode");
-        println!("Type /help for commands.\n");
         let cli = crate::channels::CliChannel::new();
 
         // Persistent conversation history across turns
-        let mut history = vec![ChatMessage::system(&system_prompt)];
+        let mut conversation_manager = ConversationManager::new(
+            mem.clone(),
+            session_id.clone(),
+            Some(config.agent.max_history_messages),
+        );
+
+        // Attempt to resume previous session
+        let resumed = conversation_manager.load_from_memory().await.unwrap_or(false);
+        if let Some(native_id) = conversation_manager.native_session_id() {
+            let len = conversation_manager.native_session_len();
+            provider.set_native_session_state(native_id.to_string(), len);
+        }
+
+        if resumed {
+            println!("🦀 Resumed previous session.");
+        } else {
+            println!("🦀 ZeroClaw Interactive Mode");
+            println!("Type /help for commands.\n");
+            conversation_manager.add_message(ChatMessage::system(&system_prompt)).await?;
+        }
 
         loop {
             print!("> ");
@@ -3019,8 +3039,8 @@ pub async fn run(
                         continue;
                     }
 
-                    history.clear();
-                    history.push(ChatMessage::system(&system_prompt));
+                    conversation_manager.history_mut().clear();
+                    conversation_manager.add_message(ChatMessage::system(&system_prompt)).await?;
                     // Clear conversation and daily memory
                     let mut cleared = 0;
                     for category in [MemoryCategory::Conversation, MemoryCategory::Daily] {
@@ -3064,11 +3084,11 @@ pub async fn run(
                 format!("{context}{user_input}")
             };
 
-            history.push(ChatMessage::user(&enriched));
+            conversation_manager.add_message(ChatMessage::user(&enriched)).await?;
 
             let response = match run_tool_call_loop(
                 provider.as_ref(),
-                &mut history,
+                &mut conversation_manager,
                 &tools_registry,
                 observer.as_ref(),
                 provider_name,
@@ -3083,6 +3103,7 @@ pub async fn run(
                 None,
                 None,
                 &[],
+                None,
             )
             .await
             {
@@ -3104,11 +3125,9 @@ pub async fn run(
             observer.record_event(&ObserverEvent::TurnComplete);
 
             // Auto-compaction before hard trimming to preserve long-context signal.
-            if let Ok(compacted) = auto_compact_history(
-                &mut history,
+            if let Ok(compacted) = conversation_manager.auto_compact(
                 provider.as_ref(),
                 model_name,
-                config.agent.max_history_messages,
             )
             .await
             {
@@ -3118,7 +3137,7 @@ pub async fn run(
             }
 
             // Hard cap as a safety net.
-            trim_history(&mut history, config.agent.max_history_messages);
+            conversation_manager.trim();
         }
     }
 
@@ -3174,6 +3193,26 @@ pub async fn process_message(config: Config, message: &str) -> Result<String> {
         config.api_key.as_deref(),
         &config,
     );
+
+    // ── MCP Tool Discovery ───────────────────────────────────────
+    if let Some(ref mcp_servers) = config.runtime.cli.mcp_servers {
+        for server_cmd in mcp_servers {
+            let parts: Vec<&str> = server_cmd.split_whitespace().collect();
+            if !parts.is_empty() {
+                let cmd = parts[0];
+                let args: Vec<String> = parts[1..].iter().map(|s| s.to_string()).collect();
+                match tools::mcp::discover_mcp_tools(cmd, &args, security.clone()).await {
+                    Ok(mcp_tools) => {
+                        tracing::info!(count = mcp_tools.len(), server = cmd, "Discovered MCP tools");
+                        tools_registry.extend(mcp_tools);
+                    }
+                    Err(e) => {
+                        tracing::warn!(server = cmd, error = %e, "Failed to discover MCP tools");
+                    }
+                }
+            }
+        }
+    }
     let peripheral_tools: Vec<Box<dyn Tool>> =
         crate::peripherals::create_peripheral_tools(&config.peripherals).await?;
     tools_registry.extend(peripheral_tools);
@@ -3182,12 +3221,17 @@ pub async fn process_message(config: Config, message: &str) -> Result<String> {
     let model_name = config
         .default_model
         .clone()
-        .unwrap_or_else(|| "anthropic/claude-sonnet-4-20250514".into());
+        .unwrap_or_else(|| "default".into());
     let provider_runtime_options = providers::ProviderRuntimeOptions {
         auth_profile_override: None,
         zeroclaw_dir: config.config_path.parent().map(std::path::PathBuf::from),
         secrets_encrypt: config.secrets.encrypt,
         reasoning_enabled: config.runtime.reasoning_enabled,
+        cli_path: config.runtime.cli.cli_path.clone(),
+        cli_timeout_secs: Some(config.runtime.cli.timeout_secs),
+        cli_allowed_tools: config.runtime.cli.allowed_tools.clone(),
+        cli_mcp_servers: config.runtime.cli.mcp_servers.clone(),
+        cli_provider_overrides: config.runtime.cli.providers.clone(),
     };
     let provider: Box<dyn Provider> = providers::create_routed_provider_with_options(
         provider_name,
@@ -3219,9 +3263,11 @@ pub async fn process_message(config: Config, message: &str) -> Result<String> {
         ("shell", "Execute terminal commands."),
         ("file_read", "Read file contents."),
         ("file_write", "Write file contents."),
+        ("file_remove", "Remove a file or directory."),
         ("memory_store", "Save to memory."),
         ("memory_recall", "Search memory."),
         ("memory_forget", "Delete a memory entry."),
+        ("status_update", "Provide a progress update or status report to the user."),
         (
             "model_routing_config",
             "Configure default model, scenario routing, and delegate agents.",
@@ -3295,14 +3341,24 @@ pub async fn process_message(config: Config, message: &str) -> Result<String> {
         format!("{context}{message}")
     };
 
-    let mut history = vec![
-        ChatMessage::system(&system_prompt),
-        ChatMessage::user(&enriched),
-    ];
+    let mut conversation_manager = ConversationManager::new(
+        mem.clone(),
+        "channel".to_string(), // TODO: allow session ID from channel
+        Some(config.agent.max_history_messages),
+    );
+    // Attempt to resume previous native session
+    let _ = conversation_manager.load_from_memory().await;
+    if let Some(native_id) = conversation_manager.native_session_id() {
+        let len = conversation_manager.native_session_len();
+        provider.set_native_session_state(native_id.to_string(), len);
+    }
+
+    conversation_manager.add_message(ChatMessage::system(&system_prompt)).await?;
+    conversation_manager.add_message(ChatMessage::user(&enriched)).await?;
 
     agent_turn(
         provider.as_ref(),
-        &mut history,
+        &mut conversation_manager,
         &tools_registry,
         observer.as_ref(),
         provider_name,
@@ -3324,6 +3380,24 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
+    use crate::memory::MemoryEntry;
+
+    struct MockMemory;
+    #[async_trait]
+    impl Memory for MockMemory {
+        fn name(&self) -> &str { "mock" }
+        async fn store(&self, _k: &str, _c: &str, _cat: MemoryCategory, _sid: Option<&str>) -> Result<()> { Ok(()) }
+        async fn recall(&self, _q: &str, _l: usize, _sid: Option<&str>) -> Result<Vec<MemoryEntry>> { Ok(vec![]) }
+        async fn get(&self, _k: &str) -> Result<Option<MemoryEntry>> { Ok(None) }
+        async fn list(&self, _c: Option<&MemoryCategory>, _sid: Option<&str>) -> Result<Vec<MemoryEntry>> { Ok(vec![]) }
+        async fn forget(&self, _k: &str) -> Result<bool> { Ok(true) }
+        async fn count(&self) -> Result<usize> { Ok(0) }
+        async fn health_check(&self) -> bool { true }
+    }
+
+    fn build_cm() -> ConversationManager {
+        ConversationManager::new(Arc::new(MockMemory), "test".into(), None)
+    }
 
     #[test]
     fn test_scrub_credentials() {
@@ -3601,15 +3675,16 @@ mod tests {
             calls: Arc::clone(&calls),
         };
 
-        let mut history = vec![ChatMessage::user(
+        let mut cm = build_cm();
+        cm.history_mut().push(ChatMessage::user(
             "please inspect [IMAGE:data:image/png;base64,iVBORw0KGgo=]".to_string(),
-        )];
+        ));
         let tools_registry: Vec<Box<dyn Tool>> = Vec::new();
         let observer = NoopObserver;
 
         let err = run_tool_call_loop(
             &provider,
-            &mut history,
+            &mut cm,
             &tools_registry,
             &observer,
             "mock-provider",
@@ -3624,6 +3699,7 @@ mod tests {
             None,
             None,
             &[],
+            None,
         )
         .await
         .expect_err("provider without vision support should fail");
@@ -3641,9 +3717,10 @@ mod tests {
         };
 
         let oversized_payload = STANDARD.encode(vec![0_u8; (1024 * 1024) + 1]);
-        let mut history = vec![ChatMessage::user(format!(
+        let mut cm = build_cm();
+        cm.history_mut().push(ChatMessage::user(format!(
             "[IMAGE:data:image/png;base64,{oversized_payload}]"
-        ))];
+        )));
 
         let tools_registry: Vec<Box<dyn Tool>> = Vec::new();
         let observer = NoopObserver;
@@ -3655,7 +3732,7 @@ mod tests {
 
         let err = run_tool_call_loop(
             &provider,
-            &mut history,
+            &mut cm,
             &tools_registry,
             &observer,
             "mock-provider",
@@ -3670,6 +3747,7 @@ mod tests {
             None,
             None,
             &[],
+            None,
         )
         .await
         .expect_err("oversized payload must fail");
@@ -3687,15 +3765,16 @@ mod tests {
             calls: Arc::clone(&calls),
         };
 
-        let mut history = vec![ChatMessage::user(
+        let mut cm = build_cm();
+        cm.history_mut().push(ChatMessage::user(
             "Analyze this [IMAGE:data:image/png;base64,iVBORw0KGgo=]".to_string(),
-        )];
+        ));
         let tools_registry: Vec<Box<dyn Tool>> = Vec::new();
         let observer = NoopObserver;
 
         let result = run_tool_call_loop(
             &provider,
-            &mut history,
+            &mut cm,
             &tools_registry,
             &observer,
             "mock-provider",
@@ -3710,6 +3789,7 @@ mod tests {
             None,
             None,
             &[],
+            None,
         )
         .await
         .expect("valid multimodal payload should pass");
@@ -3813,15 +3893,14 @@ mod tests {
         };
         let approval_mgr = ApprovalManager::from_config(&approval_cfg);
 
-        let mut history = vec![
-            ChatMessage::system("test-system"),
-            ChatMessage::user("run tool calls"),
-        ];
+        let mut cm = build_cm();
+        cm.history_mut().push(ChatMessage::system("test-system"));
+        cm.history_mut().push(ChatMessage::user("run tool calls"));
         let observer = NoopObserver;
 
         let result = run_tool_call_loop(
             &provider,
-            &mut history,
+            &mut cm,
             &tools_registry,
             &observer,
             "mock-provider",
@@ -3836,6 +3915,7 @@ mod tests {
             None,
             None,
             &[],
+            None,
         )
         .await
         .expect("parallel execution should complete");
@@ -3846,7 +3926,7 @@ mod tests {
             "tools should execute successfully"
         );
 
-        let tool_results_message = history
+        let tool_results_message = cm.history()
             .iter()
             .find(|msg| msg.role == "user" && msg.content.starts_with("[Tool results]"))
             .expect("tool results message should be present");
@@ -3882,15 +3962,14 @@ mod tests {
             Arc::clone(&invocations),
         ))];
 
-        let mut history = vec![
-            ChatMessage::system("test-system"),
-            ChatMessage::user("run tool calls"),
-        ];
+        let mut cm = build_cm();
+        cm.history_mut().push(ChatMessage::system("test-system"));
+        cm.history_mut().push(ChatMessage::user("run tool calls"));
         let observer = NoopObserver;
 
         let result = run_tool_call_loop(
             &provider,
-            &mut history,
+            &mut cm,
             &tools_registry,
             &observer,
             "mock-provider",
@@ -3905,6 +3984,7 @@ mod tests {
             None,
             None,
             &[],
+            None,
         )
         .await
         .expect("loop should finish after deduplicating repeated calls");
@@ -3916,7 +3996,7 @@ mod tests {
             "duplicate tool call with same args should not execute twice"
         );
 
-        let tool_results = history
+        let tool_results = cm.history()
             .iter()
             .find(|msg| msg.role == "user" && msg.content.starts_with("[Tool results]"))
             .expect("prompt-mode tool result payload should be present");
@@ -3938,15 +4018,14 @@ mod tests {
             Arc::clone(&invocations),
         ))];
 
-        let mut history = vec![
-            ChatMessage::system("test-system"),
-            ChatMessage::user("run tool calls"),
-        ];
+        let mut cm = build_cm();
+        cm.history_mut().push(ChatMessage::system("test-system"));
+        cm.history_mut().push(ChatMessage::user("run tool calls"));
         let observer = NoopObserver;
 
         let result = run_tool_call_loop(
             &provider,
-            &mut history,
+            &mut cm,
             &tools_registry,
             &observer,
             "mock-provider",
@@ -3961,6 +4040,7 @@ mod tests {
             None,
             None,
             &[],
+            None,
         )
         .await
         .expect("native fallback id flow should complete");
@@ -3968,13 +4048,13 @@ mod tests {
         assert_eq!(result, "done");
         assert_eq!(invocations.load(Ordering::SeqCst), 1);
         assert!(
-            history.iter().any(|msg| {
+            cm.history().iter().any(|msg| {
                 msg.role == "tool" && msg.content.contains("\"tool_call_id\":\"call_abc\"")
             }),
             "tool result should preserve parsed fallback tool_call_id in native mode"
         );
         assert!(
-            history
+            cm.history()
                 .iter()
                 .all(|msg| !(msg.role == "user" && msg.content.starts_with("[Tool results]"))),
             "native mode should use role=tool history instead of prompt fallback wrapper"
@@ -4031,6 +4111,26 @@ Some text after."#;
         let (text, calls) = parse_tool_calls(response);
         assert!(calls.is_empty());
         assert!(text.contains("Some text after."));
+    }
+
+    #[test]
+    fn parse_tool_calls_handles_flat_json_hallucination() {
+        let response = r#"<tool_call>
+{"name": "shell", "command": "./gradlew tasks"}
+</tool_call>
+<tool_call>
+{"name": "content_search", "pattern": "sdk.dir", "path": "local.properties"}
+</tool_call>"#;
+
+        let (_, calls) = parse_tool_calls(response);
+        assert_eq!(calls.len(), 2);
+        
+        assert_eq!(calls[0].name, "shell");
+        assert_eq!(calls[0].arguments.get("command").unwrap().as_str().unwrap(), "./gradlew tasks");
+        
+        assert_eq!(calls[1].name, "content_search");
+        assert_eq!(calls[1].arguments.get("pattern").unwrap().as_str().unwrap(), "sdk.dir");
+        assert_eq!(calls[1].arguments.get("path").unwrap().as_str().unwrap(), "local.properties");
     }
 
     #[test]
@@ -4305,29 +4405,33 @@ Done."#;
     }
 
     #[test]
-    fn parse_tool_calls_handles_minimax_invoke_with_surrounding_text() {
-        let response = r#"Preface
-<minimax:tool_call>
-<invoke name='http_request'>
-<parameter name='url'>https://example.com</parameter>
-<parameter name='method'>GET</parameter>
-</invoke>
-</minimax:tool_call>
-Tail"#;
+    fn parse_tool_calls_handles_minimax_nested_tags() {
+        let response = r#"<minimax:tool_call>
+<tool_call>
+{"name": "shell", "arguments": {"command": "ls -la"}}
+</tool_call>
+</minimax:tool_call>"#;
 
         let (text, calls) = parse_tool_calls(response);
-        assert!(text.contains("Preface"));
-        assert!(text.contains("Tail"));
+        assert!(text.is_empty());
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].name, "http_request");
-        assert_eq!(
-            calls[0].arguments.get("url").unwrap().as_str().unwrap(),
-            "https://example.com"
-        );
-        assert_eq!(
-            calls[0].arguments.get("method").unwrap().as_str().unwrap(),
-            "GET"
-        );
+        assert_eq!(calls[0].name, "shell");
+        assert_eq!(calls[0].arguments["command"], "ls -la");
+    }
+
+    #[test]
+    fn parse_tool_calls_handles_minimax_with_attributes() {
+        let response = r#"<minimax:toolcall provider="minimax">
+<invoke name="shell">
+<parameter name="command">whoami</parameter>
+</invoke>
+</minimax:toolcall>"#;
+
+        let (text, calls) = parse_tool_calls(response);
+        assert!(text.is_empty());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "shell");
+        assert_eq!(calls[0].arguments["command"], "whoami");
     }
 
     #[test]
@@ -4435,70 +4539,6 @@ Tail"#;
     }
 
     #[test]
-    fn trim_history_preserves_system_prompt() {
-        let mut history = vec![ChatMessage::system("system prompt")];
-        for i in 0..DEFAULT_MAX_HISTORY_MESSAGES + 20 {
-            history.push(ChatMessage::user(format!("msg {i}")));
-        }
-        let original_len = history.len();
-        assert!(original_len > DEFAULT_MAX_HISTORY_MESSAGES + 1);
-
-        trim_history(&mut history, DEFAULT_MAX_HISTORY_MESSAGES);
-
-        // System prompt preserved
-        assert_eq!(history[0].role, "system");
-        assert_eq!(history[0].content, "system prompt");
-        // Trimmed to limit
-        assert_eq!(history.len(), DEFAULT_MAX_HISTORY_MESSAGES + 1); // +1 for system
-                                                                     // Most recent messages preserved
-        let last = &history[history.len() - 1];
-        assert_eq!(
-            last.content,
-            format!("msg {}", DEFAULT_MAX_HISTORY_MESSAGES + 19)
-        );
-    }
-
-    #[test]
-    fn trim_history_noop_when_within_limit() {
-        let mut history = vec![
-            ChatMessage::system("sys"),
-            ChatMessage::user("hello"),
-            ChatMessage::assistant("hi"),
-        ];
-        trim_history(&mut history, DEFAULT_MAX_HISTORY_MESSAGES);
-        assert_eq!(history.len(), 3);
-    }
-
-    #[test]
-    fn build_compaction_transcript_formats_roles() {
-        let messages = vec![
-            ChatMessage::user("I like dark mode"),
-            ChatMessage::assistant("Got it"),
-        ];
-        let transcript = build_compaction_transcript(&messages);
-        assert!(transcript.contains("USER: I like dark mode"));
-        assert!(transcript.contains("ASSISTANT: Got it"));
-    }
-
-    #[test]
-    fn apply_compaction_summary_replaces_old_segment() {
-        let mut history = vec![
-            ChatMessage::system("sys"),
-            ChatMessage::user("old 1"),
-            ChatMessage::assistant("old 2"),
-            ChatMessage::user("recent 1"),
-            ChatMessage::assistant("recent 2"),
-        ];
-
-        apply_compaction_summary(&mut history, 1, 3, "- user prefers concise replies");
-
-        assert_eq!(history.len(), 4);
-        assert!(history[1].content.contains("Compaction summary"));
-        assert!(history[2].content.contains("recent 1"));
-        assert!(history[3].content.contains("recent 2"));
-    }
-
-    #[test]
     fn autosave_memory_key_has_prefix_and_uniqueness() {
         let key1 = autosave_memory_key("user_msg");
         let key2 = autosave_memory_key("user_msg");
@@ -4542,7 +4582,7 @@ Tail"#;
         .await
         .unwrap();
         mem.store(
-            "user_msg_real",
+            "user_fact_real",
             "User asked for concise status updates",
             MemoryCategory::Conversation,
             None,
@@ -4551,7 +4591,7 @@ Tail"#;
         .unwrap();
 
         let context = build_context(&mem, "status updates", 0.0).await;
-        assert!(context.contains("user_msg_real"));
+        assert!(context.contains("user_fact_real"));
         assert!(!context.contains("assistant_resp_poisoned"));
         assert!(!context.contains("fabricated event"));
     }
@@ -4623,42 +4663,6 @@ Done."#;
         let result = parse_tool_call_value(&value);
         assert!(result.is_some());
         assert_eq!(result.unwrap().name, "test");
-    }
-
-    // ═══════════════════════════════════════════════════════════════════════
-    // Recovery Tests - History Management
-    // ═══════════════════════════════════════════════════════════════════════
-
-    #[test]
-    fn trim_history_with_no_system_prompt() {
-        // Recovery: History without system prompt should trim correctly
-        let mut history = vec![];
-        for i in 0..DEFAULT_MAX_HISTORY_MESSAGES + 20 {
-            history.push(ChatMessage::user(format!("msg {i}")));
-        }
-        trim_history(&mut history, DEFAULT_MAX_HISTORY_MESSAGES);
-        assert_eq!(history.len(), DEFAULT_MAX_HISTORY_MESSAGES);
-    }
-
-    #[test]
-    fn trim_history_preserves_role_ordering() {
-        // Recovery: After trimming, role ordering should remain consistent
-        let mut history = vec![ChatMessage::system("system")];
-        for i in 0..DEFAULT_MAX_HISTORY_MESSAGES + 10 {
-            history.push(ChatMessage::user(format!("user {i}")));
-            history.push(ChatMessage::assistant(format!("assistant {i}")));
-        }
-        trim_history(&mut history, DEFAULT_MAX_HISTORY_MESSAGES);
-        assert_eq!(history[0].role, "system");
-        assert_eq!(history[history.len() - 1].role, "assistant");
-    }
-
-    #[test]
-    fn trim_history_with_only_system_prompt() {
-        // Recovery: Only system prompt should not be trimmed
-        let mut history = vec![ChatMessage::system("system prompt")];
-        trim_history(&mut history, DEFAULT_MAX_HISTORY_MESSAGES);
-        assert_eq!(history.len(), 1);
     }
 
     // ═══════════════════════════════════════════════════════════════════════
@@ -5059,51 +5063,6 @@ Let me check the result."#;
         assert_eq!(result, input, "short values should not be redacted");
     }
 
-    // ─────────────────────────────────────────────────────────────────────
-    // TG4 (inline): trim_history edge cases
-    // ─────────────────────────────────────────────────────────────────────
-
-    #[test]
-    fn trim_history_empty_history() {
-        let mut history: Vec<crate::providers::ChatMessage> = vec![];
-        trim_history(&mut history, 10);
-        assert!(history.is_empty());
-    }
-
-    #[test]
-    fn trim_history_system_only() {
-        let mut history = vec![crate::providers::ChatMessage::system("system prompt")];
-        trim_history(&mut history, 10);
-        assert_eq!(history.len(), 1);
-        assert_eq!(history[0].role, "system");
-    }
-
-    #[test]
-    fn trim_history_exactly_at_limit() {
-        let mut history = vec![
-            crate::providers::ChatMessage::system("system"),
-            crate::providers::ChatMessage::user("msg 1"),
-            crate::providers::ChatMessage::assistant("reply 1"),
-        ];
-        trim_history(&mut history, 2); // 2 non-system messages = exactly at limit
-        assert_eq!(history.len(), 3, "should not trim when exactly at limit");
-    }
-
-    #[test]
-    fn trim_history_removes_oldest_non_system() {
-        let mut history = vec![
-            crate::providers::ChatMessage::system("system"),
-            crate::providers::ChatMessage::user("old msg"),
-            crate::providers::ChatMessage::assistant("old reply"),
-            crate::providers::ChatMessage::user("new msg"),
-            crate::providers::ChatMessage::assistant("new reply"),
-        ];
-        trim_history(&mut history, 2);
-        assert_eq!(history.len(), 3); // system + 2 kept
-        assert_eq!(history[0].role, "system");
-        assert_eq!(history[1].content, "new msg");
-    }
-
     /// When `build_system_prompt_with_mode` is called with `native_tools = true`,
     /// the output must contain ZERO XML protocol artifacts. In the native path
     /// `build_tool_instructions` is never called, so the system prompt alone
@@ -5307,67 +5266,56 @@ Let me check the result."#;
         assert!(parse_glm_shortened_body("tool name>value").is_none());
     }
 
+    #[tokio::test]
+    async fn run_tool_call_loop_triggers_reflection_on_malformed_call() {
+        // First turn: Malformed call (invalid JSON)
+        // Second turn: Success (after receiving reflection error)
+        // Third turn: Final answer
+        let responses = vec![
+            "I will call a tool: <tool_call>{\"name\": \"counting\", \"value\":",
+            "Sorry, let me try again: <tool_call>{\"name\": \"counting\", \"arguments\": {\"value\": \"ref\"}}</tool_call>",
+            "Done.",
+        ];
+        let mock = ScriptedProvider::from_text_responses(responses);
+
+        let mem = Arc::new(crate::memory::none::NoneMemory::new());
+        let mut cm = ConversationManager::new(mem, "test".into(), None);
+        cm.add_message(ChatMessage::user("List files")).await.unwrap();
+
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let registry: Vec<Box<dyn Tool>> = vec![Box::new(CountingTool::new("counting", invocations.clone()))];
+        let observer = NoopObserver;
+
+        let result = run_tool_call_loop(
+            &mock,
+            &mut cm,
+            &registry,
+            &observer,
+            "mock",
+            "model",
+            0.7,
+            true,
+            None,
+            "test",
+            &crate::config::MultimodalConfig::default(),
+            5,
+            None,
+            None,
+            None,
+            &[],
+            None,
+        ).await.unwrap();
+
+        assert_eq!(result, "Done.");
+        // History should contain: 1. User original, 2. Assistant malformed, 3. User reflection error, 4. Assistant valid call, 5. Tool result, 6. Assistant final
+        assert!(cm.history().len() >= 6);
+        let reflection_msg = &cm.history()[2];
+        assert_eq!(reflection_msg.role, "user");
+        assert!(reflection_msg.content.contains("ERROR: Your previous response contained a suspected tool call that could not be parsed"));
+        
+        // Ensure the tool was eventually called exactly once
+        assert_eq!(invocations.load(Ordering::SeqCst), 1);
+    }
+
     // ═══════════════════════════════════════════════════════════════════════
-    // reasoning_content pass-through tests for history builders
-    // ═══════════════════════════════════════════════════════════════════════
-
-    #[test]
-    fn build_native_assistant_history_includes_reasoning_content() {
-        let calls = vec![ToolCall {
-            id: "call_1".into(),
-            name: "shell".into(),
-            arguments: "{}".into(),
-        }];
-        let result = build_native_assistant_history("answer", &calls, Some("thinking step"));
-        let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
-        assert_eq!(parsed["content"].as_str(), Some("answer"));
-        assert_eq!(parsed["reasoning_content"].as_str(), Some("thinking step"));
-        assert!(parsed["tool_calls"].is_array());
-    }
-
-    #[test]
-    fn build_native_assistant_history_omits_reasoning_content_when_none() {
-        let calls = vec![ToolCall {
-            id: "call_1".into(),
-            name: "shell".into(),
-            arguments: "{}".into(),
-        }];
-        let result = build_native_assistant_history("answer", &calls, None);
-        let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
-        assert_eq!(parsed["content"].as_str(), Some("answer"));
-        assert!(parsed.get("reasoning_content").is_none());
-    }
-
-    #[test]
-    fn build_native_assistant_history_from_parsed_calls_includes_reasoning_content() {
-        let calls = vec![ParsedToolCall {
-            name: "shell".into(),
-            arguments: serde_json::json!({"command": "pwd"}),
-            tool_call_id: Some("call_2".into()),
-        }];
-        let result = build_native_assistant_history_from_parsed_calls(
-            "answer",
-            &calls,
-            Some("deep thought"),
-        );
-        assert!(result.is_some());
-        let parsed: serde_json::Value = serde_json::from_str(result.as_deref().unwrap()).unwrap();
-        assert_eq!(parsed["content"].as_str(), Some("answer"));
-        assert_eq!(parsed["reasoning_content"].as_str(), Some("deep thought"));
-        assert!(parsed["tool_calls"].is_array());
-    }
-
-    #[test]
-    fn build_native_assistant_history_from_parsed_calls_omits_reasoning_content_when_none() {
-        let calls = vec![ParsedToolCall {
-            name: "shell".into(),
-            arguments: serde_json::json!({"command": "pwd"}),
-            tool_call_id: Some("call_2".into()),
-        }];
-        let result = build_native_assistant_history_from_parsed_calls("answer", &calls, None);
-        assert!(result.is_some());
-        let parsed: serde_json::Value = serde_json::from_str(result.as_deref().unwrap()).unwrap();
-        assert_eq!(parsed["content"].as_str(), Some("answer"));
-        assert!(parsed.get("reasoning_content").is_none());
-    }
 }
